@@ -183,14 +183,19 @@
       transition: transform 0.14s ease, filter 0.2s ease, box-shadow 0.2s ease;
     }
 
-    .submit-btn:hover {
+    .submit-btn:hover:not(:disabled) {
       filter: brightness(1.08);
       box-shadow:
         inset 0 1px 0 rgba(255, 255, 255, 0.45),
         0 12px 28px rgba(56, 189, 248, 0.45);
     }
 
-    .submit-btn:active {
+    .submit-btn:disabled {
+      opacity: 0.65;
+      cursor: not-allowed;
+    }
+
+    .submit-btn:active:not(:disabled) {
       transform: scale(0.98);
     }
 
@@ -205,6 +210,12 @@
       display: none;
       text-align: center;
       backdrop-filter: blur(10px);
+    }
+
+    .toast.error {
+      background: rgba(244, 63, 94, 0.22);
+      border-color: rgba(251, 113, 133, 0.55);
+      color: #fecdd3;
     }
 
     .hidden {
@@ -500,7 +511,7 @@
           <textarea id="reason" placeholder="Опиши ситуацию и почему просишь разблокировку..." required></textarea>
         </div>
 
-        <button type="submit" class="submit-btn">Отправить апелляцию</button>
+        <button type="submit" class="submit-btn" id="submitBtn">Отправить апелляцию</button>
         <div class="toast" id="toastMsg">Апеляция на разблокировку отправлена.</div>
       </form>
     </div>
@@ -510,21 +521,23 @@
       <div class="admin-bar">
         <div>
           <h1>Заявки на разблокировку (<span id="countBadge">0</span>)</h1>
-          <p class="subtitle" style="margin-bottom: 0;">Просмотр и управление полученными апеляциями</p>
+          <p class="subtitle" style="margin-bottom: 0;">Синхронизация с облаком в реальном времени</p>
         </div>
         <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
-          <select id="statusFilter" class="filter-select" onchange="renderApps()">
+          <select id="statusFilter" class="filter-select">
             <option value="all">Все статусы</option>
             <option value="new">На рассмотрении</option>
             <option value="accepted">Разблокирован</option>
             <option value="rejected">Отклонено</option>
           </select>
-          <button class="clear-btn" onclick="clearAll()">Очистить всё</button>
-          <button class="back-btn" onclick="closeAdmin()">Закрыть</button>
+          <button type="button" class="clear-btn" id="clearAllBtn">Очистить всё</button>
+          <button type="button" class="back-btn" id="closeAdminBtn">Закрыть</button>
         </div>
       </div>
 
-      <div class="apps-list" id="appsList"></div>
+      <div class="apps-list" id="appsList">
+        <div class="empty-state">Загрузка заявок из облака...</div>
+      </div>
     </div>
   </div>
 
@@ -544,20 +557,55 @@
       />
       <div class="pin-error" id="pinError"></div>
       <div class="pin-actions">
-        <button type="button" class="pin-btn" onclick="closePinModal()">Отмена</button>
+        <button type="button" class="pin-btn" id="cancelPinBtn">Отмена</button>
         <button type="submit" class="pin-btn primary">Войти</button>
       </div>
     </form>
   </div>
 
-  <script>
-    const STORAGE_KEY = "maxflom_unban_appeals_glass_v1";
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js";
+    import { getAnalytics } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-analytics.js";
+    import {
+      getFirestore,
+      collection,
+      addDoc,
+      doc,
+      updateDoc,
+      deleteDoc,
+      onSnapshot,
+      query,
+      orderBy,
+      serverTimestamp
+    } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-firestore.js";
+
+    const firebaseConfig = {
+      apiKey: "AIzaSyAceaYXLrShjIkcIyTdhD8kakna1drhixs",
+      authDomain: "appelationtipo.firebaseapp.com",
+      projectId: "appelationtipo",
+      storageBucket: "appelationtipo.firebasestorage.app",
+      messagingSenderId: "137279288632",
+      appId: "1:137279288632:web:c6704119195e527606fdcd",
+      measurementId: "G-LPP0WV2RKQ"
+    };
+
+    const app = initializeApp(firebaseConfig);
+    try {
+      getAnalytics(app);
+    } catch (_) {}
+
+    const db = getFirestore(app);
+    const appealsCol = collection(db, "appeals");
+
     // Побітовая обфускация PIN-кода без прямого написания цифр в исходнике
     const PIN_SIG = (() => {
       const m = [75, 70, 74, 69];
       return m.map((x) => String.fromCharCode(x ^ 114)).join("");
     })();
+
     let isUnlocked = false;
+    let cachedApps = [];
+    let unsubscribeListener = null;
 
     // Выбор мессенджера (MAX / ВК / WhatsApp)
     document.querySelectorAll(".platform-btn").forEach((btn) => {
@@ -605,21 +653,14 @@
       phoneInput.value = formatPhoneMask(phoneInput.value);
     });
 
-    function getApps() {
-      try {
-        return JSON.parse(localStorage.getItem(STORAGE_KEY)) || [];
-      } catch {
-        return [];
-      }
-    }
-
-    function saveApps(apps) {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(apps));
-      updateCounter();
-    }
-
-    function updateCounter() {
-      document.getElementById("countBadge").textContent = getApps().length;
+    function showToast(text, isError = false) {
+      const toast = document.getElementById("toastMsg");
+      toast.textContent = text;
+      toast.classList.toggle("error", isError);
+      toast.style.display = "block";
+      setTimeout(() => {
+        toast.style.display = "none";
+      }, 3500);
     }
 
     function openPinModal() {
@@ -636,10 +677,31 @@
       document.getElementById("pinModal").classList.add("hidden");
     }
 
+    function startRealtimeSync() {
+      if (unsubscribeListener) return;
+      const q = query(appealsCol, orderBy("createdTs", "desc"));
+      unsubscribeListener = onSnapshot(
+        q,
+        (snapshot) => {
+          cachedApps = snapshot.docs.map((d) => ({
+            docId: d.id,
+            ...d.data()
+          }));
+          document.getElementById("countBadge").textContent = cachedApps.length;
+          renderApps();
+        },
+        (error) => {
+          console.error("Firestore read error:", error);
+          document.getElementById("appsList").innerHTML =
+            `<div class="empty-state">Ошибка доступа к базе Firestore. Проверь правила (Rules) в Firebase Console.</div>`;
+        }
+      );
+    }
+
     function openAdmin() {
       document.getElementById("formSection").classList.add("hidden");
       document.getElementById("listSection").classList.remove("hidden");
-      updateCounter();
+      startRealtimeSync();
       renderApps();
     }
 
@@ -648,7 +710,11 @@
       document.getElementById("formSection").classList.remove("hidden");
     }
 
-    document.addEventListener("keydown", function (e) {
+    document.getElementById("cancelPinBtn").addEventListener("click", closePinModal);
+    document.getElementById("closeAdminBtn").addEventListener("click", closeAdmin);
+    document.getElementById("statusFilter").addEventListener("change", renderApps);
+
+    document.addEventListener("keydown", (e) => {
       const tag = document.activeElement?.tagName;
       const isTyping = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 
@@ -667,7 +733,7 @@
       }
     });
 
-    document.getElementById("pinForm").addEventListener("submit", function (e) {
+    document.getElementById("pinForm").addEventListener("submit", (e) => {
       e.preventDefault();
       const entered = document.getElementById("pinInput").value.trim();
 
@@ -682,61 +748,78 @@
       }
     });
 
-    document.getElementById("unbanForm").addEventListener("submit", function (e) {
+    // Отправка заявки в Firebase Firestore
+    document.getElementById("unbanForm").addEventListener("submit", async function (e) {
       e.preventDefault();
+      const btn = document.getElementById("submitBtn");
+      btn.disabled = true;
+      btn.textContent = "Отправка...";
 
-      const newApp = {
-        id: Date.now(),
-        platform: document.getElementById("platformValue").value || "MAX",
-        name: document.getElementById("userName").value.trim(),
-        phone: formatPhoneMask(document.getElementById("userPhone").value.trim()),
-        reason: document.getElementById("reason").value.trim(),
-        status: "new",
-        createdAt: new Date().toLocaleString("ru-RU", {
-          day: "2-digit",
-          month: "2-digit",
-          year: "numeric",
-          hour: "2-digit",
-          minute: "2-digit"
-        })
-      };
-
-      const apps = getApps();
-      apps.unshift(newApp);
-      saveApps(apps);
-
-      this.reset();
-      document.querySelectorAll(".platform-btn").forEach((b, idx) => {
-        b.classList.toggle("active", idx === 0);
+      const nowStr = new Date().toLocaleString("ru-RU", {
+        day: "2-digit",
+        month: "2-digit",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit"
       });
-      document.getElementById("platformValue").value = "MAX";
 
-      const toast = document.getElementById("toastMsg");
-      toast.style.display = "block";
-      setTimeout(() => {
-        toast.style.display = "none";
-      }, 3000);
+      try {
+        await addDoc(appealsCol, {
+          platform: document.getElementById("platformValue").value || "MAX",
+          name: document.getElementById("userName").value.trim(),
+          phone: formatPhoneMask(document.getElementById("userPhone").value.trim()),
+          reason: document.getElementById("reason").value.trim(),
+          status: "new",
+          createdAt: nowStr,
+          createdTs: Date.now(),
+          serverTime: serverTimestamp()
+        });
+
+        this.reset();
+        document.querySelectorAll(".platform-btn").forEach((b, idx) => {
+          b.classList.toggle("active", idx === 0);
+        });
+        document.getElementById("platformValue").value = "MAX";
+
+        showToast("Апеляция на разблокировку успешно отправлена!");
+      } catch (err) {
+        console.error("Firestore write error:", err);
+        showToast("Не удалось отправить заявку. Проверь правила базы Firestore.", true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Отправить апелляцию";
+      }
     });
 
-    function setStatus(id, status) {
-      const apps = getApps().map((app) =>
-        app.id === id ? { ...app, status } : app
-      );
-      saveApps(apps);
-      renderApps();
-    }
+    document.getElementById("clearAllBtn").addEventListener("click", async () => {
+      if (!cachedApps.length) return;
+      if (!confirm("Удалить все заявки из облака безвозвратно?")) return;
+      try {
+        await Promise.all(cachedApps.map((item) => deleteDoc(doc(db, "appeals", item.docId))));
+      } catch (err) {
+        alert("Ошибка при очистке базы: " + err.message);
+      }
+    });
 
-    function deleteApp(id) {
-      const apps = getApps().filter((app) => app.id !== id);
-      saveApps(apps);
-      renderApps();
-    }
+    // Делегирование кликов по кнопкам внутри списка заявок
+    document.getElementById("appsList").addEventListener("click", async (e) => {
+      const btn = e.target.closest("button[data-action]");
+      if (!btn) return;
+      const docId = btn.dataset.id;
+      const action = btn.dataset.action;
 
-    function clearAll() {
-      if (!confirm("Удалить все заявки безвозвратно?")) return;
-      saveApps([]);
-      renderApps();
-    }
+      try {
+        if (action === "accept") {
+          await updateDoc(doc(db, "appeals", docId), { status: "accepted" });
+        } else if (action === "reject") {
+          await updateDoc(doc(db, "appeals", docId), { status: "rejected" });
+        } else if (action === "delete") {
+          await deleteDoc(doc(db, "appeals", docId));
+        }
+      } catch (err) {
+        alert("Ошибка обновления заявки: " + err.message);
+      }
+    });
 
     function escapeHtml(str) {
       return String(str || "")
@@ -749,7 +832,7 @@
     function renderApps() {
       const listEl = document.getElementById("appsList");
       const filter = document.getElementById("statusFilter").value;
-      const apps = getApps().filter((app) => filter === "all" || app.status === filter);
+      const apps = cachedApps.filter((app) => filter === "all" || app.status === filter);
 
       if (apps.length === 0) {
         listEl.innerHTML = `<div class="empty-state">Заявок пока нет.</div>`;
@@ -768,7 +851,7 @@
           <div class="app-item">
             <div class="app-top">
               <span class="app-name">${escapeHtml(app.name)}</span>
-              <span class="badge ${app.status}">${statusLabels[app.status]}</span>
+              <span class="badge ${escapeHtml(app.status)}">${statusLabels[app.status] || "На рассмотрении"}</span>
             </div>
             <div class="app-meta">
               <span>Мессенджер: <b>${escapeHtml(app.platform || "MAX")}</b></span>
@@ -778,9 +861,9 @@
             <div class="app-footer">
               <span>Отправлено: ${escapeHtml(app.createdAt)}</span>
               <div class="actions">
-                <button class="act-btn ok" onclick="setStatus(${app.id}, 'accepted')">Разблокировать</button>
-                <button class="act-btn no" onclick="setStatus(${app.id}, 'rejected')">Отклонить</button>
-                <button class="act-btn" onclick="deleteApp(${app.id})">Удалить</button>
+                <button type="button" class="act-btn ok" data-action="accept" data-id="${escapeHtml(app.docId)}">Разблокировать</button>
+                <button type="button" class="act-btn no" data-action="reject" data-id="${escapeHtml(app.docId)}">Отклонить</button>
+                <button type="button" class="act-btn" data-action="delete" data-id="${escapeHtml(app.docId)}">Удалить</button>
               </div>
             </div>
           </div>
@@ -788,8 +871,6 @@
         )
         .join("");
     }
-
-    updateCounter();
   </script>
 </body>
 </html>
